@@ -2,16 +2,22 @@
 require('dotenv').config();
 
 const express = require('express');
-const cors = require('cors');
 const path = require('path');
 const { GoogleGenAI } = require('@google/genai');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+const SUPPORTED_LEVELS = new Set([
+    'class6', 'class7', 'class8', 'class9',
+    'class10', 'class11', 'class12', 'jee'
+]);
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_HISTORY_MESSAGES = 10;
+
+// The frontend is served by this same Express app, so cross-origin access
+// is not required. Keep JSON request bodies bounded to protect the API.
+app.use(express.json({ limit: '64kb' }));
 
 // Serve frontend from public folder
 app.use(express.static(path.join(__dirname, 'public')));
@@ -151,38 +157,71 @@ async function generateWithRetry(request, maxAttempts = 3) {
 app.post('/chat', async (req, res) => {
 
     try {
-        const { message, level, history = [] } = req.body || {};
+        const body = req.body;
 
-        // Validate message
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return res.status(400).json({
+                error: "A JSON request body is required"
+            });
+        }
+
+        const { message, history = [] } = body;
+        const level = body.level ?? 'class6';
+
         if (typeof message !== 'string' || !message.trim()) {
             return res.status(400).json({
                 error: "Message is required"
             });
         }
 
-        // Prepare conversation history
-        const contents = [];
-
-        if (Array.isArray(history)) {
-            history.forEach(msg => {
-
-                if (
-                    (msg.role === 'user' || msg.role === 'assistant') &&
-                    typeof msg.content === 'string'
-                ) {
-                    contents.push({
-                        role: msg.role === 'assistant' ? 'model' : 'user',
-                        parts: [{ text: msg.content }]
-                    });
-                }
-
+        const trimmedMessage = message.trim();
+        if (trimmedMessage.length > MAX_MESSAGE_LENGTH) {
+            return res.status(400).json({
+                error: `Message must be at most ${MAX_MESSAGE_LENGTH} characters`
             });
         }
 
-        // Add current question
+        if (typeof level !== 'string' || !SUPPORTED_LEVELS.has(level)) {
+            return res.status(400).json({
+                error: "Unsupported learning level"
+            });
+        }
+
+        if (!Array.isArray(history) || history.length > MAX_HISTORY_MESSAGES) {
+            return res.status(400).json({
+                error: `History must be an array of at most ${MAX_HISTORY_MESSAGES} messages`
+            });
+        }
+
+        // Treat client-supplied history as untrusted input and bound its size.
+        const contents = [];
+        for (const item of history) {
+            if (
+                !item ||
+                typeof item !== 'object' ||
+                Array.isArray(item) ||
+                !['user', 'assistant'].includes(item.role) ||
+                typeof item.content !== 'string' ||
+                item.content.length > MAX_MESSAGE_LENGTH
+            ) {
+                return res.status(400).json({
+                    error: "Each history item must have a user/assistant role and text content of at most 4000 characters"
+                });
+            }
+
+            const historyText = item.content.trim();
+            if (historyText) {
+                contents.push({
+                    role: item.role === 'assistant' ? 'model' : 'user',
+                    parts: [{ text: historyText }]
+                });
+            }
+        }
+
+        // Add the current question after the validated history.
         contents.push({
             role: 'user',
-            parts: [{ text: message.trim() }]
+            parts: [{ text: trimmedMessage }]
         });
 
         // Generate Gemini response
